@@ -3,9 +3,11 @@ use alloc::vec::Vec;
 
 use keetanetwork_account::AccountPrivateKey;
 use keetanetwork_crypto::algorithms::aes_gcm::Aes256Gcm;
+use keetanetwork_crypto::error::CryptoError;
 use keetanetwork_crypto::operations::encryption::NonceGeneration;
 use rasn::prelude::*;
 
+use crate::asn1::oids;
 use crate::generated::SensitiveAttributeCipher;
 use crate::sensitive_attributes::error::SensitiveAttributeError;
 
@@ -13,6 +15,11 @@ use crate::sensitive_attributes::error::SensitiveAttributeError;
 type Result<T> = core::result::Result<T, SensitiveAttributeError>;
 
 /// Set up cipher for decryption using keypair and cipher info.
+///
+/// Returns [`CryptoError::UnsupportedAlgorithm`] if the cipher is not
+/// AES-256-GCM and [`CryptoError::InvalidIvSize`] if `ivOrNonce` is not
+/// exactly [`Aes256Gcm::nonce_size`] bytes. Both are checked before the
+/// symmetric key is decrypted.
 pub(crate) fn setup_cipher_for_decryption<T>(
 	keypair: &T,
 	cipher_info: &SensitiveAttributeCipher,
@@ -20,14 +27,21 @@ pub(crate) fn setup_cipher_for_decryption<T>(
 where
 	T: AccountPrivateKey,
 {
-	// Decrypt the symmetric key with the keypair
-	let decrypted_symmetric_key = keypair.decrypt(&cipher_info.key)?;
-	// Extract nonce and set up cipher
+	// Only AES-256-GCM is implemented
+	if cipher_info.algorithm != oids::AES_256_GCM {
+		return Err(CryptoError::UnsupportedAlgorithm { algorithm: cipher_info.algorithm.to_string() }.into());
+	}
+	// The nonce is decoded from DER, so its length is not guaranteed
 	let nonce_bytes = cipher_info.iv_or_nonce.as_ref();
-	let nonce = <Aes256Gcm as NonceGeneration>::Nonce::from_slice(nonce_bytes);
+	if nonce_bytes.len() != Aes256Gcm::nonce_size() {
+		return Err(CryptoError::InvalidIvSize.into());
+	}
+	let nonce = <Aes256Gcm as NonceGeneration>::Nonce::clone_from_slice(nonce_bytes);
+	// Decrypt the symmetric key with the keypair and set up the cipher
+	let decrypted_symmetric_key = keypair.decrypt(&cipher_info.key)?;
 	let cipher = Aes256Gcm::new(&decrypted_symmetric_key)?;
 
-	Ok((cipher, *nonce))
+	Ok((cipher, nonce))
 }
 
 /// Create hash input for proof validation.
@@ -161,6 +175,23 @@ mod tests {
 		let encrypted = cipher.encrypt(&nonce, test_data.as_ref())?;
 		let decrypted = cipher.decrypt(&nonce, encrypted.as_ref())?;
 		assert_eq!(test_data.as_ref(), decrypted.as_slice());
+		Ok(())
+	}
+
+	#[test]
+	fn test_setup_cipher_unsupported_algorithm() -> core::result::Result<(), Box<dyn std::error::Error>> {
+		let account = create_account_from_seed::<KeyECDSASECP256K1>(0);
+		let symmetric_key = generate_random_seed()?;
+		let encrypted_key = account.keypair.encrypt(symmetric_key.expose_secret())?;
+		let nonce = Aes256Gcm::generate_nonce();
+
+		// Valid key and nonce, but the cipher is not AES-256-GCM
+		let cipher_info = SensitiveAttributeCipher::new(oids::SHA3_256, nonce.to_vec().into(), encrypted_key.into());
+		let result = setup_cipher_for_decryption(&account.keypair, &cipher_info);
+		assert!(matches!(
+			result,
+			Err(SensitiveAttributeError::CryptoError { source: CryptoError::UnsupportedAlgorithm { .. } })
+		));
 		Ok(())
 	}
 

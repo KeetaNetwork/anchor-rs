@@ -532,6 +532,7 @@ impl TryFrom<Vec<u8>> for SensitiveAttribute {
 #[cfg(test)]
 mod tests {
 	use keetanetwork_account::Account;
+	use keetanetwork_crypto::error::CryptoError;
 
 	use super::*;
 	use crate::test_all_key_types;
@@ -646,5 +647,48 @@ mod tests {
 			.expect("decrypt roundtrip");
 		assert_eq!(decrypted_original.expose_secret(), decrypted_roundtrip.expose_secret());
 		assert_eq!(decrypted_roundtrip.expose_secret(), test_value);
+	});
+
+	test_all_key_types!(test_sensitive_attribute_nonce_length, |account: Account<_>| {
+		let test_value = b"test value for nonce length";
+		let original = create_test_sensitive_attribute(&account, test_value);
+
+		for nonce_len in [0usize, 12, 13, 16] {
+			// Resize the builder's 12-byte nonce, then round-trip through DER
+			// the way attributes read from a certificate arrive.
+			let mut sensitive_attr = original.clone();
+			let mut nonce = sensitive_attr.cipher.iv_or_nonce.to_vec();
+			nonce.resize(nonce_len, 0);
+			sensitive_attr.cipher.iv_or_nonce = nonce.into();
+			let der_bytes = sensitive_attr.to_der().expect("to der");
+			let sensitive_attr = SensitiveAttribute::try_from(der_bytes).expect("decode attribute");
+
+			if nonce_len == 12 {
+				let decrypted = sensitive_attr
+					.decrypt(&account.keypair)
+					.expect("decrypt with 12-byte nonce");
+				assert_eq!(decrypted.expose_secret(), test_value);
+				continue;
+			}
+
+			let decrypt = sensitive_attr.decrypt(&account.keypair);
+			assert!(
+				matches!(decrypt, Err(SensitiveAttributeError::CryptoError { source: CryptoError::InvalidIvSize })),
+				"decrypt with {nonce_len}-byte nonce"
+			);
+			let decrypt_string = sensitive_attr.decrypt_as_string(&account.keypair);
+			assert!(
+				matches!(
+					decrypt_string,
+					Err(SensitiveAttributeError::CryptoError { source: CryptoError::InvalidIvSize })
+				),
+				"decrypt_as_string with {nonce_len}-byte nonce"
+			);
+			let proof = sensitive_attr.to_proof(&account.keypair);
+			assert!(
+				matches!(proof, Err(SensitiveAttributeError::CryptoError { source: CryptoError::InvalidIvSize })),
+				"to_proof with {nonce_len}-byte nonce"
+			);
+		}
 	});
 }
