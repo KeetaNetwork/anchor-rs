@@ -653,7 +653,7 @@ mod tests {
 		let test_value = b"test value for nonce length";
 		let original = create_test_sensitive_attribute(&account, test_value);
 
-		for nonce_len in [0usize, 12, 13, 16] {
+		for nonce_len in [0usize, 11, 12, 13, 16] {
 			// Resize the builder's 12-byte nonce, then round-trip through DER
 			// the way attributes read from a certificate arrive.
 			let mut sensitive_attr = original.clone();

@@ -593,14 +593,12 @@ impl KycCertificate {
 #[cfg(test)]
 mod tests {
 	use keetanetwork_account::{Account, AccountError, Accountable, KeyECDSASECP256K1};
-	use keetanetwork_crypto::error::CryptoError;
 	use keetanetwork_crypto::prelude::{CryptoSignerWithOptions, IntoSecret, SignatureEncoding};
 	use keetanetwork_x509::certificates::CertificateBuilder as X509CertificateBuilder;
 	use keetanetwork_x509::utils::create_dn;
 	use keetanetwork_x509::SerialNumber;
 
 	use super::*;
-	use crate::sensitive_attributes::error::SensitiveAttributeError;
 	use crate::testing::{create_account_from_seed, create_test_certificate_builder};
 
 	/// Helper function to create a test X.509 certificate.
@@ -773,87 +771,6 @@ mod tests {
 	}
 
 	crate::test_all_key_types!(test_certificate_proof, test_certificate_proof_functionality);
-
-	/// Build a certificate whose sensitive `email` attribute carries a nonce of
-	/// `nonce_len` bytes (the builder's 12-byte nonce, resized).
-	fn certificate_with_email_nonce_len(account: &Account<KeyECDSASECP256K1>, nonce_len: usize) -> KycCertificate {
-		use keetanetwork_x509::certificates::ExtensionBuilder;
-
-		use crate::kyc_schema::builder::AttributeBuilderLike;
-		use crate::kyc_schema::codec::encode_value;
-		use crate::kyc_schema::AttributeBuilder;
-		use crate::sensitive_attributes::SensitiveAttributeBuilder;
-
-		let oid = get_sensitive_attribute_oid("email").expect("email oid");
-		let encoded = encode_value(oid.to_string(), b"john@example.com").expect("encode email");
-		let mut sensitive_attr = SensitiveAttributeBuilder::new()
-			.with_value(encoded)
-			.build(&account.keypair)
-			.expect("build sensitive attribute");
-		let mut nonce = sensitive_attr.cipher.iv_or_nonce.to_vec();
-		nonce.resize(nonce_len, 0);
-		sensitive_attr.cipher.iv_or_nonce = nonce.into();
-
-		let attribute = AttributeBuilder::new()
-			.with_oid(oid)
-			.with_value(sensitive_attr.to_der().expect("sensitive attribute der"))
-			.as_sensitive()
-			.build()
-			.expect("build attribute");
-		let mut kyc_attributes = KycAttributes::new();
-		kyc_attributes.add_attribute(attribute);
-		let extension = ExtensionBuilder::new()
-			.with_oid(oids::keeta::KYC_ATTRIBUTES_EXTENSION.to_string())
-			.with_value(rasn::der::encode(&kyc_attributes).expect("encode kyc attributes"))
-			.with_critical(false)
-			.build()
-			.expect("build kyc extension");
-
-		create_test_certificate_builder(account)
-			.with_extension(extension)
-			.build(&account.keypair, &account.keypair)
-			.expect("build certificate")
-	}
-
-	#[test]
-	fn test_certificate_sensitive_attribute_nonce_length() {
-		let account = create_account_from_seed::<KeyECDSASECP256K1>(0);
-
-		// The builder's own 12-byte nonce decrypts and proves.
-		let certificate = certificate_with_email_nonce_len(&account, 12);
-		let email = certificate
-			.decrypt_attribute("email", &account.keypair)
-			.expect("decrypt email");
-		assert_eq!(email, b"john@example.com");
-		assert!(certificate
-			.prove_attribute("email", &account.keypair)
-			.is_ok());
-
-		for nonce_len in [0usize, 13, 16] {
-			let certificate = certificate_with_email_nonce_len(&account, nonce_len);
-
-			let decrypt = certificate.decrypt_attribute("email", &account.keypair);
-			assert!(
-				matches!(
-					decrypt,
-					Err(KycCertificateError::SensitiveAttributeError {
-						source: SensitiveAttributeError::CryptoError { source: CryptoError::InvalidIvSize }
-					})
-				),
-				"decrypt_attribute with {nonce_len}-byte nonce"
-			);
-			let proof = certificate.prove_attribute("email", &account.keypair);
-			assert!(
-				matches!(
-					proof,
-					Err(KycCertificateError::SensitiveAttributeError {
-						source: SensitiveAttributeError::CryptoError { source: CryptoError::InvalidIvSize }
-					})
-				),
-				"prove_attribute with {nonce_len}-byte nonce"
-			);
-		}
-	}
 
 	#[cfg(feature = "serde")]
 	#[test]
