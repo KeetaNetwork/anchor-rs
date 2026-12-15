@@ -569,7 +569,9 @@ impl AssetMovementProvider<'_> {
 	/// # Errors
 	///
 	/// Returns [`AnchorClientError::UnsupportedOperation`] when the provider
-	/// does not advertise `shareKYC`, [`AnchorClientError::Timeout`] when the
+	/// does not advertise `shareKYC`, [`AnchorClientError::Url`] when the
+	/// promise URL resolves to another origin than the `shareKYC` endpoint
+	/// (refused before it is polled), [`AnchorClientError::Timeout`] when the
 	/// promise does not resolve within `options.timeout_ms`, or any request
 	/// failure.
 	pub async fn share_kyc_attributes_and_wait<S, Fut>(
@@ -631,12 +633,21 @@ impl AssetMovementProvider<'_> {
 	}
 }
 
-/// Resolve a promise URL against the share-KYC endpoint `base`. An absolute
-/// promise URL replaces the base; a root- or path-relative one is joined onto
-/// it.
+/// Resolve a promise URL against the share-KYC endpoint `base`. A root- or
+/// path-relative promise URL is joined onto it; one that resolves to another
+/// origin (scheme, host or port) is refused, as in the TypeScript client.
 fn join_promise_url(base: &str, promise: &str) -> Result<String, AnchorClientError> {
 	let base = url::Url::parse(base)?;
 	let joined = base.join(promise)?;
+	if joined.origin() != base.origin() {
+		return Err(AnchorClientError::Url {
+			reason: alloc::format!(
+				"promiseURL must be on the provider's origin ({})",
+				base.origin().ascii_serialization()
+			),
+		});
+	}
+
 	Ok(joined.to_string())
 }
 
@@ -733,23 +744,44 @@ mod tests {
 	}
 
 	#[test]
-	fn a_root_relative_promise_url_resolves_against_the_share_endpoint() -> Result<(), AnchorClientError> {
-		let resolved = join_promise_url("https://anchor.example/api/shareKYC", "/_promises/abc")?;
-		assert_eq!(resolved, "https://anchor.example/_promises/abc");
-		Ok(())
-	}
+	fn promise_urls_resolve_only_on_the_share_endpoint_origin() {
+		const SHARE: &str = "https://anchor.example/api/shareKYC";
 
-	#[test]
-	fn a_path_relative_promise_url_resolves_beside_the_endpoint() -> Result<(), AnchorClientError> {
-		let resolved = join_promise_url("https://anchor.example/api/shareKYC", "status/42")?;
-		assert_eq!(resolved, "https://anchor.example/api/status/42");
-		Ok(())
-	}
+		// (case, base, promise, expected resolved URL; `None` means refused)
+		let cases = [
+			("root-relative", SHARE, "/_promises/abc", Some("https://anchor.example/_promises/abc")),
+			("path-relative", SHARE, "status/42", Some("https://anchor.example/api/status/42")),
+			("absolute, same origin", SHARE, "https://anchor.example/p/1", Some("https://anchor.example/p/1")),
+			(
+				"explicit default port",
+				"https://anchor.example",
+				"https://anchor.example:443/p/1",
+				Some("https://anchor.example/p/1"),
+			),
+			(
+				"base with explicit default port",
+				"https://anchor.example:443/api/shareKYC",
+				"https://anchor.example/p/1",
+				Some("https://anchor.example/p/1"),
+			),
+			("another host", SHARE, "https://other.example/p/1", None),
+			("another scheme", SHARE, "http://anchor.example/p/1", None),
+			("another port", SHARE, "https://anchor.example:8443/p/1", None),
+			("scheme-relative, another host", SHARE, "//other.example/p/1", None),
+		];
 
-	#[test]
-	fn an_absolute_promise_url_replaces_the_base() -> Result<(), AnchorClientError> {
-		let resolved = join_promise_url("https://anchor.example/api/shareKYC", "https://other.example/p/1")?;
-		assert_eq!(resolved, "https://other.example/p/1");
-		Ok(())
+		for (name, base, promise, expected) in cases {
+			let resolved = join_promise_url(base, promise);
+			match expected {
+				Some(url) => assert!(
+					matches!(&resolved, Ok(resolved) if resolved == url),
+					"`{name}` should resolve to {url}, got {resolved:?}"
+				),
+				None => assert!(
+					matches!(resolved, Err(AnchorClientError::Url { .. })),
+					"`{name}` should be refused, got {resolved:?}"
+				),
+			}
+		}
 	}
 }
