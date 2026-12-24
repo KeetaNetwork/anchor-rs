@@ -727,6 +727,19 @@ mod tests {
 	}
 
 	#[test]
+	fn a_thrown_pending_review_folds_into_action_required() {
+		let body = json!({
+			"ok": false,
+			"name": "KeetaAssetMovementAnchorKYCPendingReviewError",
+			"code": "KEETA_ANCHOR_ASSET_MOVEMENT_KYC_PENDING_REVIEW",
+			"error": "User KYC is pending review by the asset movement provider",
+			"data": { "promiseURL": "/_promises/1" }
+		});
+		let status = resolve_account_status(&body, 403);
+		assert!(matches!(status, Ok(AccountStatus::ActionRequired { .. })), "got {status:?}");
+	}
+
+	#[test]
 	fn an_unrecognized_error_is_a_service_failure() {
 		let body = json!({ "ok": false, "name": "Other", "code": "NOPE", "error": "boom" });
 		assert!(matches!(resolve_account_status(&body, 500), Err(AnchorClientError::Service { status: 500 })));

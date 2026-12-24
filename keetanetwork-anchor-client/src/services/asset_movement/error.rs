@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 const KYC_SHARE_NEEDED: &str = "KEETA_ANCHOR_ASSET_MOVEMENT_KYC_SHARE_NEEDED";
 /// The additional-KYC-needed transport code.
 const ADDITIONAL_KYC_NEEDED: &str = "KEETA_ANCHOR_ASSET_MOVEMENT_ADDITIONAL_KYC_NEEDED";
+/// The KYC-pending-review transport code.
+const KYC_PENDING_REVIEW: &str = "KEETA_ANCHOR_ASSET_MOVEMENT_KYC_PENDING_REVIEW";
 /// The operation-not-supported transport code.
 const OPERATION_NOT_SUPPORTED: &str = "KEETA_ANCHOR_ASSET_MOVEMENT_OPERATION_NOT_SUPPORTED";
 /// The user-action-needed transport code.
@@ -44,6 +46,13 @@ pub enum AssetMovementBlocker {
 	AdditionalKycNeeded {
 		/// The flow the user must complete, when specified.
 		to_complete_flow: Option<Value>,
+	},
+
+	/// The anchor is still reviewing the KYC attributes the user shared.
+	KycPendingReview {
+		/// The URL that reports when the review completes, when specified. A
+		/// relative one resolves against the provider's `shareKYC` operation.
+		promise_url: Option<String>,
 	},
 
 	/// The requested operation is not supported for the given asset or rail.
@@ -78,6 +87,7 @@ impl AssetMovementBlocker {
 		match self {
 			Self::KycShareNeeded { .. } => Some(KYC_SHARE_NEEDED),
 			Self::AdditionalKycNeeded { .. } => Some(ADDITIONAL_KYC_NEEDED),
+			Self::KycPendingReview { .. } => Some(KYC_PENDING_REVIEW),
 			Self::OperationNotSupported { .. } => Some(OPERATION_NOT_SUPPORTED),
 			Self::UserActionNeeded { .. } => Some(USER_ACTION_NEEDED),
 			Self::Other { .. } => None,
@@ -102,6 +112,9 @@ impl AssetMovementBlocker {
 			Self::AdditionalKycNeeded { to_complete_flow } => {
 				json!({ "type": "additionalKycNeeded", "toCompleteFlow": to_complete_flow })
 			}
+			Self::KycPendingReview { promise_url } => {
+				json!({ "type": "kycPendingReview", "promiseURL": promise_url })
+			}
 			Self::OperationNotSupported { for_asset, for_rail } => {
 				json!({ "type": "operationNotSupported", "forAsset": for_asset, "forRail": for_rail })
 			}
@@ -124,12 +137,10 @@ impl AssetMovementBlocker {
 			Some(ADDITIONAL_KYC_NEEDED) => {
 				Self::AdditionalKycNeeded { to_complete_flow: field(data, "toCompleteFlow") }
 			}
+			Some(KYC_PENDING_REVIEW) => Self::KycPendingReview { promise_url: string_field(data, "promiseURL") },
 			Some(OPERATION_NOT_SUPPORTED) => Self::OperationNotSupported {
 				for_asset: field(data, "forAsset"),
-				for_rail: field(data, "forRail")
-					.as_ref()
-					.and_then(Value::as_str)
-					.map(str::to_string),
+				for_rail: string_field(data, "forRail"),
 			},
 			Some(USER_ACTION_NEEDED) => Self::UserActionNeeded { actions_needed: array_field(data, "actionsNeeded") },
 			_ => Self::other(entry, code),
@@ -194,6 +205,14 @@ fn field(data: Option<&Value>, key: &str) -> Option<Value> {
 	data.and_then(|data| data.get(key))
 		.filter(|value| !value.is_null())
 		.cloned()
+}
+
+/// Read a string field from an optional `data` object.
+fn string_field(data: Option<&Value>, key: &str) -> Option<String> {
+	field(data, key)
+		.as_ref()
+		.and_then(Value::as_str)
+		.map(str::to_string)
 }
 
 /// Read an array field from an optional `data` object, defaulting to empty.
@@ -273,7 +292,9 @@ mod tests {
 
 	#[test]
 	fn a_recognized_blocker_reports_its_transport_code() {
-		for code in [KYC_SHARE_NEEDED, ADDITIONAL_KYC_NEEDED, OPERATION_NOT_SUPPORTED, USER_ACTION_NEEDED] {
+		for code in
+			[KYC_SHARE_NEEDED, ADDITIONAL_KYC_NEEDED, KYC_PENDING_REVIEW, OPERATION_NOT_SUPPORTED, USER_ACTION_NEEDED]
+		{
 			let entry = json!({ "code": code, "name": "n", "error": "e", "data": {} });
 			let blocker = AssetMovementBlocker::from_transport(&entry);
 			assert_eq!(blocker.transport_code(), Some(code));
@@ -306,6 +327,16 @@ mod tests {
 	}
 
 	#[test]
+	fn a_pending_review_blocker_rehydrates_its_promise_url() {
+		let cases = [(json!({ "promiseURL": "/_promises/1" }), Some("/_promises/1".to_string())), (json!({}), None)];
+		for (data, promise_url) in cases {
+			let entry = json!({ "code": KYC_PENDING_REVIEW, "name": "n", "error": "e", "data": data });
+			let blocker = AssetMovementBlocker::from_transport(&entry);
+			assert_eq!(blocker, AssetMovementBlocker::KycPendingReview { promise_url });
+		}
+	}
+
+	#[test]
 	fn a_user_action_blocker_rehydrates_its_actions() {
 		let entry = json!({
 			"code": USER_ACTION_NEEDED,
@@ -327,6 +358,10 @@ mod tests {
 			(
 				AssetMovementBlocker::AdditionalKycNeeded { to_complete_flow: None },
 				json!({ "type": "additionalKycNeeded", "toCompleteFlow": null }),
+			),
+			(
+				AssetMovementBlocker::KycPendingReview { promise_url: Some("/_promises/1".to_string()) },
+				json!({ "type": "kycPendingReview", "promiseURL": "/_promises/1" }),
 			),
 			(
 				AssetMovementBlocker::OperationNotSupported {
