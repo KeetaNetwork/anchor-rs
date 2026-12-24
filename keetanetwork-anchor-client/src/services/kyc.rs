@@ -255,7 +255,7 @@ mod client {
 			Ok(outcome)
 		}
 
-		/// Fetch the certificates issued for verification `id`.
+		/// Fetch the certificates issued for verification `id` (signed URL).
 		///
 		/// A pending verification yields [`AnchorOutcome::Retry`].
 		///
@@ -270,7 +270,7 @@ mod client {
 			let endpoint = endpoint_for(self.info.operations.get_certificates.as_deref(), "getCertificates")?;
 			let params = [("id", id.as_ref())];
 			let method = Method::Get;
-			let auth = Auth::None;
+			let auth = Auth::SignedUrl;
 			let body = None;
 
 			let call = Call {
@@ -345,12 +345,48 @@ mod client {
 
 #[cfg(test)]
 mod tests {
+	use alloc::boxed::Box;
 	use alloc::string::ToString;
+	use alloc::sync::Arc;
 	use alloc::vec;
 
+	use async_trait::async_trait;
+	use keetanetwork_account::{GenericAccount, KeyED25519};
+	use keetanetwork_anchor::signing::{verify_url, Signable, Url, VerifyOptions};
+	use keetanetwork_anchor::testing::create_account_from_seed;
+	use keetanetwork_client::KeetaClient;
 	use serde_json::json;
 
 	use super::*;
+	use crate::error::TransportError;
+	use crate::resolver::Resolver;
+	use crate::service::{AnchorContext, AnchorOutcome};
+	use crate::transport::{AnchorHttpTransport, HttpResponse};
+
+	/// An anchor that, like the reference server, answers a `GET` only when
+	/// its URL carries a valid signature over an empty payload.
+	#[derive(Debug)]
+	struct SignedUrlAnchor;
+
+	#[async_trait]
+	impl AnchorHttpTransport for SignedUrlAnchor {
+		async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+			let unsigned: &[Signable<'_>] = &[];
+			let authenticated =
+				Url::parse(url).is_ok_and(|url| verify_url(&url, unsigned, &VerifyOptions::default()).is_ok());
+
+			let (status, body) = match authenticated {
+				true => (200, json!({ "ok": true, "results": [{ "certificate": "leaf-pem" }] })),
+				false => (400, json!({ "ok": false, "error": "Authentication required" })),
+			};
+
+			Ok(HttpResponse::new(status, body.to_string()))
+		}
+
+		async fn post(&self, _url: &str, _body: &[u8]) -> Result<HttpResponse, TransportError> {
+			Ok(HttpResponse::new(405, Vec::new()))
+		}
+	}
 
 	/// A provider entry advertising the given country codes, or none for a
 	/// worldwide provider.
@@ -383,5 +419,26 @@ mod tests {
 	fn no_providers_fold_to_an_empty_union() {
 		let folded: SupportedCountries = core::iter::empty().collect();
 		assert!(matches!(folded, SupportedCountries::Countries(countries) if countries.is_empty()));
+	}
+
+	#[tokio::test]
+	async fn get_certificates_signs_the_url() -> Result<(), Box<dyn core::error::Error>> {
+		let transport = Arc::new(SignedUrlAnchor);
+		let signer = GenericAccount::Ed25519(create_account_from_seed::<KeyED25519>(0));
+		let roots: [GenericAccount; 0] = [];
+		let resolver = Resolver::new(KeetaClient::new("http://node.test"), transport.clone(), roots);
+		let client = KycClient::new(AnchorContext::new(resolver, transport, signer));
+
+		let entry = json!({
+			"operations": { "getCertificates": "https://kyc.test/api/getCertificates/{id}" },
+			"ca": "ca-pem",
+		});
+		let info = KycProviderInfo::try_from(("a".to_string(), &entry))?;
+
+		let outcome = client.provider(info).get_certificates("ready").await?;
+		assert!(matches!(outcome, AnchorOutcome::Ready(certificates)
+			if certificates.results.iter().map(|issued| issued.certificate.as_str()).eq(["leaf-pem"])));
+
+		Ok(())
 	}
 }
