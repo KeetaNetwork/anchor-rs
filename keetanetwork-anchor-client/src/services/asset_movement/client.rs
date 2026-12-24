@@ -211,7 +211,8 @@ impl AssetMovementClient {
 	/// `options.timeout_ms`.
 	///
 	/// The promise contract is status-only (a settled `200` may carry any
-	/// body), so the poll reads the raw response instead of decoding it.
+	/// body), so the poll reads the raw response instead of decoding it. Only
+	/// a `202` is pending; a failure status ends the poll.
 	async fn poll_promise<S, Fut>(
 		&self,
 		url: &str,
@@ -238,11 +239,7 @@ impl AssetMovementClient {
 			};
 
 			let response = self.context.caller().send(call).await?;
-			let Some(after_ms) = pending_delay(&response) else {
-				if !response.is_success() {
-					return Err(AnchorClientError::Service { status: response.status });
-				}
-
+			let Some(after_ms) = pending_delay(response)? else {
 				return Ok(ShareKycOutcome { is_pending: false, promise_url: None });
 			};
 
@@ -689,9 +686,79 @@ fn resolve_account_status(body: &Value, status: u16) -> Result<AccountStatus, An
 
 #[cfg(test)]
 mod tests {
+	use alloc::boxed::Box;
+	use alloc::sync::Arc;
+
+	use async_trait::async_trait;
+	use keetanetwork_account::{GenericAccount, KeyED25519};
+	use keetanetwork_anchor::testing::create_account_from_seed;
+	use keetanetwork_client::KeetaClient;
 	use serde_json::json;
 
 	use super::*;
+	use crate::error::TransportError;
+	use crate::resolver::Resolver;
+	use crate::transport::{AnchorHttpTransport, HttpResponse, RetryAfter};
+
+	/// An anchor that answers every request with the same response.
+	#[derive(Debug)]
+	struct FixedAnchor(HttpResponse);
+
+	#[async_trait]
+	impl AnchorHttpTransport for FixedAnchor {
+		async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+			Ok(self.0.clone())
+		}
+
+		async fn post(&self, _url: &str, _body: &[u8]) -> Result<HttpResponse, TransportError> {
+			Ok(self.0.clone())
+		}
+	}
+
+	/// Poll a promise that always answers with `response`.
+	async fn poll(response: HttpResponse) -> Result<ShareKycOutcome, AnchorClientError> {
+		let transport = Arc::new(FixedAnchor(response));
+		let signer = GenericAccount::Ed25519(create_account_from_seed::<KeyED25519>(0));
+		let roots: [GenericAccount; 0] = [];
+		let resolver = Resolver::new(KeetaClient::new("http://node.test"), transport.clone(), roots);
+		let client = AssetMovementClient::new(AnchorContext::new(resolver, transport, signer));
+
+		client
+			.poll_promise("https://anchor.test/_promises/1", AwaitOptions::default(), |_millis| async {})
+			.await
+	}
+
+	#[tokio::test]
+	async fn a_promise_is_pending_only_while_accepted() {
+		let pending = poll(HttpResponse::new(202, "")).await;
+		assert!(matches!(pending, Err(AnchorClientError::Timeout { .. })), "got {pending:?}");
+
+		let missing = poll(HttpResponse::new(404, "{}")).await;
+		assert!(matches!(missing, Err(AnchorClientError::Service { status: 404 })), "got {missing:?}");
+
+		let hinted = HttpResponse::new(500, "{}").with_retry_after(Some(RetryAfter::Seconds(1)));
+		let failed = poll(hinted).await;
+		assert!(matches!(failed, Err(AnchorClientError::Service { status: 500 })), "got {failed:?}");
+	}
+
+	#[tokio::test]
+	async fn a_rejected_promise_keeps_its_blocker() {
+		let body = json!({
+			"ok": false,
+			"name": "KeetaAssetMovementAnchorAdditionalKYCNeededError",
+			"code": "KEETA_ANCHOR_ASSET_MOVEMENT_ADDITIONAL_KYC_NEEDED",
+			"error": "additional KYC needed",
+			"data": { "toCompleteFlow": null }
+		});
+		let rejected = poll(HttpResponse::new(403, body.to_string())).await;
+		assert!(
+			matches!(
+				rejected,
+				Err(AnchorClientError::Blocker { blocker: AssetMovementBlocker::AdditionalKycNeeded { .. } })
+			),
+			"got {rejected:?}"
+		);
+	}
 
 	#[test]
 	fn a_ready_account_resolves_to_ready() -> Result<(), AnchorClientError> {

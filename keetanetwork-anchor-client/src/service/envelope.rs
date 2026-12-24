@@ -102,14 +102,26 @@ mod decode {
 		AnchorClientError::Service { status: response.status }
 	}
 
-	/// The retry delay when `response` reports a pending resource, or [`None`]
-	/// when it is settled. Unlike [`classify`], the body is only consulted for
-	/// its optional `retryAfter` hint, so a settled response with an opaque
-	/// body still resolves.
+	/// The retry delay while `response` reports a pending promise, or [`None`]
+	/// once it has completed. Unlike [`classify`], only a `202` is pending, and
+	/// the body of a completed promise is not decoded, so an opaque one still
+	/// resolves.
+	///
+	/// # Errors
+	///
+	/// Returns [`AnchorClientError::Blocker`] or [`AnchorClientError::Service`]
+	/// when the promise failed.
 	#[cfg(feature = "asset")]
-	pub(crate) fn pending_delay(response: &HttpResponse) -> Option<u32> {
+	pub(crate) fn pending_delay(response: HttpResponse) -> Result<Option<u32>, AnchorClientError> {
+		if !response.is_success() {
+			return Err(failure(response));
+		}
+		if response.status != ACCEPTED {
+			return Ok(None);
+		}
+
 		let envelope = serde_json::from_slice::<Envelope>(&response.body).unwrap_or_default();
-		retry_delay(response, &envelope)
+		Ok(retry_delay(&response, &envelope))
 	}
 
 	/// The retry delay for a pending resource: an explicit body `retryAfter`,
@@ -223,12 +235,13 @@ mod decode {
 
 		#[cfg(feature = "asset")]
 		#[test]
-		fn pending_delay_reads_the_hint_and_settles_on_success() {
+		fn pending_delay_reads_the_hint_and_settles_on_success() -> Result<(), AnchorClientError> {
 			let pending = HttpResponse::new(ACCEPTED, br#"{"retryAfter":250}"#.to_vec());
-			assert_eq!(pending_delay(&pending), Some(250));
+			assert_eq!(pending_delay(pending)?, Some(250));
 
 			let settled = HttpResponse::new(200, b"opaque".to_vec());
-			assert_eq!(pending_delay(&settled), None);
+			assert_eq!(pending_delay(settled)?, None);
+			Ok(())
 		}
 
 		#[test]
