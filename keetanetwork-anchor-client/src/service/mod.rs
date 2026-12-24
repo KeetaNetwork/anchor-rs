@@ -8,7 +8,7 @@ pub use endpoint::Endpoint;
 pub use envelope::AnchorOutcome;
 
 #[cfg(feature = "asset")]
-pub(crate) use envelope::pending_delay;
+pub(crate) use envelope::{pending_delay, settled};
 
 mod caller;
 mod context;

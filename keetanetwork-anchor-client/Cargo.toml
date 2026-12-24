@@ -17,6 +17,10 @@ path = "src/lib.rs"
 name = "asset_movement"
 required-features = ["asset"]
 
+[[test]]
+name = "asset_failures"
+required-features = ["asset"]
+
 # The on-chain certificate read and trust evaluation are `trust`-gated.
 [[test]]
 name = "account_certificates"

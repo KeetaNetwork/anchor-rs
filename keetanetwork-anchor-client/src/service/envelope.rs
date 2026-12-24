@@ -26,7 +26,7 @@ impl<T> AnchorOutcome<T> {
 pub(crate) use decode::classify;
 
 #[cfg(feature = "asset")]
-pub(crate) use decode::pending_delay;
+pub(crate) use decode::{pending_delay, settled};
 
 mod decode {
 	use serde::de::DeserializeOwned;
@@ -78,12 +78,43 @@ mod decode {
 		if let Some(after_ms) = retry_delay(&response, &envelope) {
 			return Ok(AnchorOutcome::Retry { after_ms });
 		}
+
+		decode(response, &envelope).map(AnchorOutcome::Ready)
+	}
+
+	/// Decode the `response` of an operation that is never polled. Unlike
+	/// [`classify`], a `202`, a `404`, or a retry hint does not hide the
+	/// result: a failure keeps its status and a success is decoded. A `202` or
+	/// a hinted success whose body does not say `ok` reports no result, so it
+	/// is an error.
+	///
+	/// # Errors
+	///
+	/// The same as [`classify`].
+	#[cfg(feature = "asset")]
+	pub(crate) fn settled<T>(response: HttpResponse) -> Result<T, AnchorClientError>
+	where
+		T: DeserializeOwned,
+	{
+		let envelope = serde_json::from_slice::<Envelope>(&response.body).unwrap_or_default();
+		let is_unsettled = envelope.ok.is_none() && retry_delay(&response, &envelope).is_some();
+		if response.is_success() && is_unsettled {
+			return Err(AnchorClientError::Body { reason: "anchor asked to retry without reporting a result".into() });
+		}
+		decode(response, &envelope)
+	}
+
+	/// The value of a successful response, or the typed error of a failed one.
+	fn decode<T>(response: HttpResponse, envelope: &Envelope) -> Result<T, AnchorClientError>
+	where
+		T: DeserializeOwned,
+	{
 		if !response.is_success() || envelope.ok == Some(false) {
 			return Err(failure(response));
 		}
 
 		let value: T = serde_json::from_slice(&response.body)?;
-		Ok(AnchorOutcome::Ready(value))
+		Ok(value)
 	}
 
 	/// The typed error for a failure response: a recognized asset-movement
