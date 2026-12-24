@@ -656,9 +656,11 @@ fn expect_ready<T>(outcome: AnchorOutcome<T>) -> Result<T, AnchorClientError> {
 		.ok_or(AnchorClientError::Body { reason: "anchor asked to retry a non-pollable operation".to_string() })
 }
 
-/// Resolve a `getAccountStatus` body into an [`AccountStatus`].
+/// Resolve a `getAccountStatus` body into an [`AccountStatus`]. A non-2xx
+/// `status` is a failure even when the body carries no `ok: false`.
 fn resolve_account_status(body: &Value, status: u16) -> Result<AccountStatus, AnchorClientError> {
-	if body.get("ok").and_then(Value::as_bool) == Some(false) {
+	let is_success = (200..300).contains(&status);
+	if !is_success || body.get("ok").and_then(Value::as_bool) == Some(false) {
 		let blocker = AssetMovementBlocker::from_transport(body);
 		return match blocker {
 			AssetMovementBlocker::Other { .. } => Err(AnchorClientError::Service { status }),
@@ -698,6 +700,13 @@ mod tests {
 		let body = json!({ "ok": true, "actionRequired": false });
 		assert_eq!(resolve_account_status(&body, 200)?, AccountStatus::Ready);
 		Ok(())
+	}
+
+	#[test]
+	fn a_failed_request_is_never_a_ready_account() {
+		let body = json!({ "message": "Forbidden" });
+		let status = resolve_account_status(&body, 403);
+		assert!(matches!(status, Err(AnchorClientError::Service { status: 403 })), "got {status:?}");
 	}
 
 	#[test]
