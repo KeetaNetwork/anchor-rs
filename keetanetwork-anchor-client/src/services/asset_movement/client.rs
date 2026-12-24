@@ -25,7 +25,7 @@ use super::response::{
 	TemplateSession, TransactionPage, Transfer, TransferStatus,
 };
 use crate::error::AnchorClientError;
-use crate::service::{pending_delay, AnchorContext, AnchorOutcome, Auth, BodyEnvelope, Call, Endpoint, Method};
+use crate::service::{pending_delay, settled, AnchorContext, Auth, BodyEnvelope, Call, Endpoint, Method};
 
 /// The transport request fields, keyed by name.
 type Fields = Map<String, Value>;
@@ -162,7 +162,7 @@ impl AssetMovementClient {
 	}
 
 	/// Fill, sign, and send a `POST`, injecting the signer's account into the
-	/// body and decoding the ready response into `T`.
+	/// body and decoding the successful response into `T`.
 	async fn post<T: DeserializeOwned>(
 		&self,
 		endpoint: &Endpoint,
@@ -181,11 +181,10 @@ impl AssetMovementClient {
 			envelope: BodyEnvelope::Flat,
 			body: Some(Value::Object(fields)),
 		};
-		let outcome = self.context.caller().invoke(call).await?;
-		expect_ready(outcome)
+		send_settled(&self.context, call).await
 	}
 
-	/// Fill, sign, and send a `GET`, decoding the ready response into `T`.
+	/// Fill, sign, and send a `GET`, decoding the successful response into `T`.
 	async fn get<T: DeserializeOwned>(
 		&self,
 		endpoint: &Endpoint,
@@ -201,9 +200,7 @@ impl AssetMovementClient {
 		let method = Method::Get;
 		let envelope = BodyEnvelope::Flat;
 		let call = Call { endpoint, params, method, auth, signed, envelope, body: None };
-		let outcome = self.context.caller().invoke(call).await?;
-
-		expect_ready(outcome)
+		send_settled(&self.context, call).await
 	}
 
 	/// Poll `url` until the anchor reports the pending share complete, pausing
@@ -648,12 +645,11 @@ fn post_auth(auth: EndpointAuth) -> Auth {
 	}
 }
 
-/// The ready value, or a body error when the anchor asked to retry a
-/// non-pollable operation.
-fn expect_ready<T>(outcome: AnchorOutcome<T>) -> Result<T, AnchorClientError> {
-	outcome
-		.ready()
-		.ok_or(AnchorClientError::Body { reason: "anchor asked to retry a non-pollable operation".to_string() })
+/// Fill, sign, and send a `call` that is never polled, decoding the successful
+/// response into `T`.
+async fn send_settled<T: DeserializeOwned>(context: &AnchorContext, call: Call<'_>) -> Result<T, AnchorClientError> {
+	let response = context.caller().send(call).await?;
+	settled(response)
 }
 
 /// Resolve a `getAccountStatus` body into an [`AccountStatus`].
